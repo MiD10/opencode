@@ -74,6 +74,8 @@ export type Output =
       readonly event: PermissionEvent
       readonly tool?: Tool
       readonly child?: Child
+      /** The asking session is not registered as a child yet; the consumer must verify parentage before asking. */
+      readonly unregistered?: boolean
     }
   | { readonly _tag: "FormAsk"; readonly form: FormEvent["data"]["form"]; readonly child?: Child }
   | { readonly _tag: "AskSettled"; readonly id: string }
@@ -102,13 +104,17 @@ export function fold(state: TurnState, event: OpenCodeEvent, ctx: TurnContext): 
   const child = sessionID ? state.children.get(sessionID) : undefined
   const openChild = child && state.openChildren.has(child.id) ? child : undefined
 
-  if (event.type === "permission.asked" && (event.data.sessionID === ctx.sessionID || openChild)) {
+  // A child session can ask before its `session.created` event was observed (reconnect, missed
+  // registration). Never drop such asks silently: forward them unregistered so the consumer can
+  // verify parentage and answer; an unanswered ask would hang the child's whole turn.
+  if (event.type === "permission.asked" && (event.data.sessionID === ctx.sessionID || openChild || !child)) {
     const tool = event.data.source?.id
       ? state.tools.get(toolKey(event.data.sessionID, event.data.source.id))
       : undefined
+    const unregistered = event.data.sessionID !== ctx.sessionID && !openChild
     return {
       state: { ...state, asks: new Set(state.asks).add(event.data.id) },
-      outputs: [{ _tag: "PermissionAsk", event, tool, child: openChild }],
+      outputs: [{ _tag: "PermissionAsk", event, tool, child: openChild, ...(unregistered ? { unregistered: true } : {}) }],
     }
   }
   if (event.type === "form.created" && (event.data.form.sessionID === ctx.sessionID || openChild)) {

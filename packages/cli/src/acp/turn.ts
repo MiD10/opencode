@@ -49,6 +49,11 @@ export const CancelDrainTimeout = Context.Reference<Duration.Input>("@opencode/c
   defaultValue: () => "5 seconds",
 })
 
+/** A permission ask the client never answers must not hang the turn forever; it falls back to reject. */
+export const AskTimeout = Context.Reference<Duration.Input>("@opencode/cli/acp/Turn/AskTimeout", {
+  defaultValue: () => "15 minutes",
+})
+
 type Subscription = {
   readonly scope: Scope.Closeable
   readonly events: Queue.Dequeue<OpenCodeEvent, unknown>
@@ -77,6 +82,7 @@ export const make = Effect.fnUntraced(function* (input: {
 }) {
   const scope = yield* Effect.scope
   const drainTimeout = yield* CancelDrainTimeout
+  const askTimeout = yield* AskTimeout
   const turns = yield* FiberMap.make<string, PromptResponse, ACPError.Failure>()
   const backgrounds = new WeakMap<Attached, Background>()
 
@@ -137,6 +143,7 @@ export const make = Effect.fnUntraced(function* (input: {
     ask: Effect.Effect<A, unknown>,
     fallback: A,
     respond: (outcome: A) => Effect.Effect<void, ACPError.Error | RequestError>,
+    timeout?: Duration.Input,
   ) =>
     Effect.gen(function* () {
       const settled = yield* Deferred.make<void>()
@@ -150,6 +157,8 @@ export const make = Effect.fnUntraced(function* (input: {
               Effect.as(fallback),
               Effect.raceFirst(Deferred.await(settled).pipe(Effect.as("settled" as const))),
               Effect.raceFirst(ask),
+              // An unanswered ask must settle on its own; the fallback decision is still replied to core.
+              Effect.raceFirst(timeout === undefined ? Effect.never : Effect.sleep(timeout).pipe(Effect.as(fallback))),
             ),
           ).pipe(
             Effect.tapCauseIf(Cause.hasDies, (cause) => Effect.logWarning("ACP ask failed", cause)),
@@ -178,19 +187,40 @@ export const make = Effect.fnUntraced(function* (input: {
           ),
         )
       case "PermissionAsk": {
-        const permission = {
-          client: input.client,
-          connection: input.connection,
-          event: output.event,
-          sessionID: output.event.data.sessionID,
-          clientSessionID: turn.ctx.sessionID,
-          cwd: turn.ctx.cwd,
-          tool: output.tool,
-          child: output.child,
+        const ask = (child: ACPChild.Session | undefined) => {
+          const permission = {
+            client: input.client,
+            connection: input.connection,
+            event: output.event,
+            sessionID: output.event.data.sessionID,
+            clientSessionID: turn.ctx.sessionID,
+            cwd: turn.ctx.cwd,
+            tool: output.tool,
+            child,
+          }
+          return queueAsk(
+            turn,
+            output.event.data.id,
+            ACPPermission.ask(permission),
+            "reject",
+            (decision) => ACPPermission.respond(permission, decision),
+            askTimeout,
+          )
         }
-        return queueAsk(turn, output.event.data.id, ACPPermission.ask(permission), "reject", (decision) =>
-          ACPPermission.respond(permission, decision),
-        )
+        if (!output.unregistered) return ask(output.child)
+        // The asking session was never registered as a child (its session.created was missed).
+        // Verify it descends from this turn's session before surfacing its ask; unrelated sessions
+        // on the shared event bus must not reach the client.
+        return Effect.gen(function* () {
+          const child = yield* resolveUnregisteredChild(input.client, turn.ctx.sessionID, output.event.data.sessionID)
+          if (!child) return
+          yield* Ref.update(turn.state, (state) => ({
+            ...state,
+            children: new Map(state.children).set(child.id, child),
+            openChildren: new Set(state.openChildren).add(child.id),
+          }))
+          yield* ask(child)
+        })
       }
       case "FormAsk":
         return Effect.gen(function* () {
@@ -477,6 +507,30 @@ export const make = Effect.fnUntraced(function* (input: {
     }),
   } satisfies Interface
 })
+
+/** Walks the parent chain of an unregistered asking session up to the turn's session; undefined when unrelated. */
+function resolveUnregisteredChild(client: OpenCodeClient, rootSessionID: Session.ID, sessionID: Session.ID) {
+  return Effect.gen(function* () {
+    const seen = new Set<string>()
+    let current: Session.ID = sessionID
+    let depth = 0
+    let directParent: Session.ID | undefined
+    let title: string | undefined
+    while (current !== rootSessionID && depth < 16 && !seen.has(current)) {
+      seen.add(current)
+      depth++
+      const info = yield* client.session.get({ sessionID: current }).pipe(Effect.catch(ACPClient.classify), Effect.option)
+      if (Option.isNone(info) || !info.value.parentID) return undefined
+      directParent ??= info.value.parentID
+      title ??= info.value.title
+      if (info.value.parentID === rootSessionID) {
+        return { id: sessionID, parentID: directParent, depth, title } satisfies ACPChild.Session
+      }
+      current = info.value.parentID
+    }
+    return undefined
+  })
+}
 
 function subagentCost(client: OpenCodeClient, sessionID: Session.ID): Effect.Effect<number, ACPError.Error> {
   return Stream.paginate(undefined, (cursor: Session.ListCursor | undefined) =>
